@@ -3,7 +3,7 @@ import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { runWolvenKit } from "../cli.js";
-import { getArchiveDir } from "../utils/paths.js";
+import { getArchiveDir, getModDir } from "../utils/paths.js";
 import { formatSuccess, formatError, formatCliResult } from "../utils/result.js";
 
 export function registerArchiveTools(server: McpServer): void {
@@ -103,6 +103,132 @@ export function registerArchiveTools(server: McpServer): void {
         return formatError(
           `Cannot read archive directory: ${e instanceof Error ? e.message : String(e)}`
         );
+      }
+    }
+  );
+
+  server.tool(
+    "search_archives",
+    "Search for files across ALL game archives by pattern. Finds which archive(s) contain files matching your query (e.g., 'katana', 'player', 'johnny'). Much faster than checking archives one by one.",
+    {
+      pattern: z
+        .string()
+        .describe("Search pattern — case-insensitive substring match (e.g., 'katana', 'saburo', 'v_sport')"),
+      limit: z
+        .number()
+        .optional()
+        .default(30)
+        .describe("Max results to return (default: 30)"),
+    },
+    async ({ pattern, limit }) => {
+      try {
+        const dir = getArchiveDir();
+        const entries = await readdir(dir);
+        const archives = entries.filter((f) => f.endsWith(".archive")).sort();
+
+        const lowerPattern = pattern.toLowerCase();
+        const matches: Array<{ archive: string; file: string }> = [];
+
+        for (const archive of archives) {
+          if (matches.length >= limit) break;
+
+          const archivePath = join(dir, archive);
+          const result = await runWolvenKit(["archive", archivePath], {
+            timeout: 30_000,
+          });
+
+          if (result.exitCode !== 0) continue;
+
+          const lines = result.stdout.split("\n");
+          for (const line of lines) {
+            if (matches.length >= limit) break;
+            if (line.toLowerCase().includes(lowerPattern)) {
+              matches.push({ archive, file: line.trim() });
+            }
+          }
+        }
+
+        if (matches.length === 0) {
+          return formatSuccess(`No files matching "${pattern}" found in ${archives.length} archives.`);
+        }
+
+        const grouped = new Map<string, string[]>();
+        for (const m of matches) {
+          const list = grouped.get(m.archive) ?? [];
+          list.push(m.file);
+          grouped.set(m.archive, list);
+        }
+
+        let output = `Found ${matches.length} file(s) matching "${pattern}":\n\n`;
+        for (const [archive, files] of grouped) {
+          output += `${archive}:\n${files.map((f) => `  ${f}`).join("\n")}\n\n`;
+        }
+
+        return formatSuccess(output.trimEnd());
+      } catch (e) {
+        return formatError(e instanceof Error ? e.message : String(e));
+      }
+    }
+  );
+
+  server.tool(
+    "list_installed_mods",
+    "List all installed .archive mods in the game's mod directory, with file sizes.",
+    {},
+    async () => {
+      try {
+        const dir = getModDir();
+        let entries: string[];
+        try {
+          entries = await readdir(dir);
+        } catch {
+          return formatSuccess(`Mod directory not found or empty: ${dir}`);
+        }
+
+        const archives = entries.filter((f) => f.endsWith(".archive")).sort();
+        if (archives.length === 0) {
+          return formatSuccess(`No mods installed in ${dir}`);
+        }
+
+        const { stat } = await import("node:fs/promises");
+        const lines: string[] = [];
+        for (const archive of archives) {
+          try {
+            const s = await stat(join(dir, archive));
+            const sizeMB = (s.size / (1024 * 1024)).toFixed(1);
+            lines.push(`  ${archive} (${sizeMB} MB)`);
+          } catch {
+            lines.push(`  ${archive} (size unknown)`);
+          }
+        }
+
+        return formatSuccess(
+          `Installed mods in ${dir} (${archives.length}):\n${lines.join("\n")}`
+        );
+      } catch (e) {
+        return formatError(e instanceof Error ? e.message : String(e));
+      }
+    }
+  );
+
+  server.tool(
+    "mod_conflicts",
+    "Detect conflicts between installed mods — shows which mods modify the same game files. Run this before installing new mods to avoid issues.",
+    {
+      modsPath: z
+        .string()
+        .optional()
+        .describe("Path to mods directory (defaults to game mod directory)"),
+    },
+    async ({ modsPath }) => {
+      try {
+        const dir = modsPath ?? getModDir();
+        const result = await runWolvenKit(["conflicts", dir], {
+          timeout: 60_000,
+        });
+        return formatCliResult(result);
+      } catch (e) {
+        return formatError(e instanceof Error ? e.message : String(e));
       }
     }
   );

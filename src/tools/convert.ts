@@ -1,7 +1,10 @@
 import { z } from "zod";
-import { readFile } from "node:fs/promises";
+import { readFile, readdir, mkdtemp, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { runWolvenKit } from "../cli.js";
+import { getArchiveDir } from "../utils/paths.js";
 import { formatSuccess, formatError, formatCliResult } from "../utils/result.js";
 
 export function registerConvertTools(server: McpServer): void {
@@ -119,4 +122,112 @@ export function registerConvertTools(server: McpServer): void {
       }
     }
   );
+
+  server.tool(
+    "get_game_file",
+    "One-step shortcut: find a game file by path, extract it from the correct archive, and convert to JSON. No need to know which archive contains it. Example: 'base\\gameplay\\items\\weapons\\melee\\katana\\preset_katana_saburo.ent'.",
+    {
+      gamePath: z
+        .string()
+        .describe("Game file path (e.g., 'base\\\\gameplay\\\\items\\\\...\\\\something.ent')"),
+      outputDir: z
+        .string()
+        .optional()
+        .describe("Output directory (defaults to a temp directory)"),
+    },
+    async ({ gamePath, outputDir }) => {
+      try {
+        // Create temp dir if no output specified
+        const outDir = outputDir ?? await mkdtemp(join(tmpdir(), "wk-"));
+        const archiveDir = getArchiveDir();
+        const archives = (await readdir(archiveDir))
+          .filter((f) => f.endsWith(".archive"))
+          .sort();
+
+        // Search for the file across archives
+        const lowerPath = gamePath.toLowerCase().replace(/\//g, "\\");
+        let foundArchive: string | null = null;
+
+        for (const archive of archives) {
+          const result = await runWolvenKit(
+            ["archive", join(archiveDir, archive)],
+            { timeout: 30_000 }
+          );
+          if (result.exitCode !== 0) continue;
+
+          const lines = result.stdout.split("\n");
+          for (const line of lines) {
+            if (line.toLowerCase().includes(lowerPath)) {
+              foundArchive = archive;
+              break;
+            }
+          }
+          if (foundArchive) break;
+        }
+
+        if (!foundArchive) {
+          return formatError(`File "${gamePath}" not found in any archive`);
+        }
+
+        // Extract the file
+        const unbundleResult = await runWolvenKit(
+          ["unbundle", "-p", join(archiveDir, foundArchive), "-o", outDir, "-w", gamePath],
+          { timeout: 60_000 }
+        );
+
+        if (unbundleResult.exitCode !== 0) {
+          return formatError(`Extract failed: ${unbundleResult.stderr || unbundleResult.stdout}`);
+        }
+
+        // Find the extracted file
+        const extractedFile = await findFileRecursive(outDir, gamePath);
+        if (!extractedFile) {
+          return formatSuccess(
+            `Extracted from ${foundArchive} to ${outDir}\n${unbundleResult.stdout}`
+          );
+        }
+
+        // Convert to JSON
+        const convertResult = await runWolvenKit(
+          ["convert", "serialize", "-p", extractedFile],
+          { timeout: 30_000 }
+        );
+
+        const jsonPath = extractedFile + ".json";
+        try {
+          const content = await readFile(jsonPath, "utf-8");
+          if (content.length > 100_000) {
+            return formatSuccess(
+              `Source: ${foundArchive}\nFile: ${jsonPath} (${Math.round(content.length / 1024)}KB)\n\nFirst 3000 chars:\n${content.slice(0, 3000)}...`
+            );
+          }
+          return formatSuccess(`Source: ${foundArchive}\nFile: ${jsonPath}\n\n${content}`);
+        } catch {
+          return formatSuccess(
+            `Extracted from ${foundArchive} to ${outDir}\nConversion: ${convertResult.stdout || "complete"}`
+          );
+        }
+      } catch (e) {
+        return formatError(e instanceof Error ? e.message : String(e));
+      }
+    }
+  );
+}
+
+async function findFileRecursive(dir: string, targetName: string): Promise<string | null> {
+  const lowerTarget = targetName.toLowerCase().replace(/\\/g, "/");
+  const entries = await readdir(dir, { withFileTypes: true });
+
+  for (const entry of entries) {
+    const fullPath = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      const found = await findFileRecursive(fullPath, targetName);
+      if (found) return found;
+    } else {
+      const relPath = fullPath.toLowerCase().replace(/\\/g, "/");
+      if (relPath.includes(lowerTarget)) return fullPath;
+    }
+  }
+
+  return null;
 }
