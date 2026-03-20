@@ -1,0 +1,17 @@
+node_modules/
+build/
+*.js.map
+*.d.ts
+!src/**/*.d.ts
+
+# Temp extraction files
+temp/
+.wk-temp/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/

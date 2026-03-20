@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "wolvenkit": {
+      "command": "node",
+      "args": ["build/index.js"],
+      "env": {
+        "WOLVENKIT_CLI": "cp77tools",
+        "CP77_GAME_DIR": "/mnt/g/SteamLibrary/steamapps/common/Cyberpunk 2077",
+        "CP77_MOD_DIR": "/mnt/g/SteamLibrary/steamapps/common/Cyberpunk 2077/archive/pc/mod"
+      }
+    }
+  }
+}
