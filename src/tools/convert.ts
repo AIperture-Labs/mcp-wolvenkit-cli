@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { readFile, readdir, mkdtemp, rm } from "node:fs/promises";
+import { readFile, writeFile, readdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -212,6 +212,102 @@ export function registerConvertTools(server: McpServer): void {
       }
     }
   );
+
+  server.tool(
+    "batch_convert",
+    "Convert multiple REDengine files to JSON in a single operation. Provide a directory and file extension filter.",
+    {
+      directory: z.string().describe("Directory containing REDengine files"),
+      extension: z
+        .string()
+        .optional()
+        .describe("File extension filter (e.g., 'mesh', 'ent', 'mi')"),
+    },
+    async ({ directory, extension }) => {
+      try {
+        const ext = extension ? (extension.startsWith(".") ? extension : `.${extension}`) : null;
+        const files = await listFilesFlat(directory);
+        const targets = ext ? files.filter((f) => f.endsWith(ext)) : files;
+
+        if (targets.length === 0) {
+          return formatSuccess(`No files found${ext ? ` with extension ${ext}` : ""}`);
+        }
+
+        let success = 0;
+        let failed = 0;
+        for (const file of targets) {
+          const result = await runWolvenKit(["convert", "serialize", "-p", file], { timeout: 30_000 });
+          if (result.exitCode === 0) success++;
+          else failed++;
+        }
+
+        return formatSuccess(`Batch convert complete: ${success} succeeded, ${failed} failed (${targets.length} total)`);
+      } catch (e) {
+        return formatError(e instanceof Error ? e.message : String(e));
+      }
+    }
+  );
+
+  server.tool(
+    "patch_json",
+    "Modify specific fields in a REDengine JSON file without editing the entire file. Provide a JSON path and new value. After patching, use convert_from_json to rebuild the game file.",
+    {
+      jsonPath: z.string().describe("Path to the .json file to patch"),
+      fieldPath: z
+        .string()
+        .describe("Dot-notation path to the field (e.g., 'Data.RootChunk.components[0].name')"),
+      value: z
+        .union([z.string(), z.number(), z.boolean(), z.null()])
+        .describe("New value to set"),
+    },
+    async ({ jsonPath, fieldPath, value }) => {
+      try {
+        const content = await readFile(jsonPath, "utf-8");
+        const parsed = JSON.parse(content);
+
+        const parts = fieldPath.split(/\.|\[(\d+)\]/).filter(Boolean);
+        let target: any = parsed;
+
+        for (let i = 0; i < parts.length - 1; i++) {
+          const key = parts[i];
+          const idx = parseInt(key, 10);
+          target = isNaN(idx) ? target[key] : target[idx];
+          if (target === undefined || target === null) {
+            return formatError(`Path "${fieldPath}" not found at segment "${key}"`);
+          }
+        }
+
+        const lastKey = parts[parts.length - 1];
+        const lastIdx = parseInt(lastKey, 10);
+        const oldValue = isNaN(lastIdx) ? target[lastKey] : target[lastIdx];
+
+        if (isNaN(lastIdx)) {
+          target[lastKey] = value;
+        } else {
+          target[lastIdx] = value;
+        }
+
+        await writeFile(jsonPath, JSON.stringify(parsed, null, 2), "utf-8");
+
+        return formatSuccess(
+          `Patched ${fieldPath}:\n  Old: ${JSON.stringify(oldValue)}\n  New: ${JSON.stringify(value)}\n\nFile: ${jsonPath}`
+        );
+      } catch (e) {
+        return formatError(e instanceof Error ? e.message : String(e));
+      }
+    }
+  );
+}
+
+async function listFilesFlat(dir: string): Promise<string[]> {
+  const entries = await readdir(dir, { withFileTypes: true });
+  const files: string[] = [];
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) files.push(...(await listFilesFlat(full)));
+    else files.push(full);
+  }
+  return files;
 }
 
 async function findFileRecursive(dir: string, targetName: string): Promise<string | null> {
